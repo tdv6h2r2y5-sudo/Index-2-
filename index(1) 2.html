@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Browser Face Swap</title>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/face_mesh.js" crossorigin="anonymous"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:#0f1115; color:#e7e9ee; }
+  header { text-align:center; padding:24px 16px 4px; }
+  header h1 { margin:0; font-size:26px; }
+  .sub { color:#8b90a0; margin:6px 0 0; font-size:14px; }
+  main { max-width:780px; margin:0 auto; padding:20px 16px 60px; }
+  .drop-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  .dropzone { border:2px dashed #2a2f3a; border-radius:12px; padding:18px; text-align:center; cursor:pointer; background:#161922; transition:.15s; }
+  .dropzone.over, .dropzone:hover { border-color:#4a86e8; background:#1b2030; }
+  .dropzone h2 { font-size:15px; margin:0 0 4px; }
+  .hint { color:#8b90a0; font-size:12px; margin:0 0 10px; }
+  .picker { color:#4a86e8; font-weight:600; font-size:14px; }
+  .filename { font-size:12px; color:#cfd3de; margin-top:6px; word-break:break-all; }
+  .face-info { font-size:12px; color:#9aa0b4; margin-top:6px; }
+  .chat-box { margin-top:18px; }
+  .chat-box h2 { font-size:15px; margin:0 0 6px; }
+  textarea { width:100%; resize:vertical; background:#161922; color:#e7e9ee; border:1px solid #2a2f3a; border-radius:10px; padding:10px; font-size:14px; }
+  #generate-btn { display:block; width:100%; margin-top:16px; padding:13px; font-size:15px; font-weight:700; border:none; border-radius:10px; background:#4a86e8; color:#fff; cursor:pointer; }
+  #generate-btn:disabled { background:#2a2f3a; color:#6b7080; cursor:not-allowed; }
+  .progress { margin-top:16px; }
+  .bar { height:10px; background:#1b2030; border-radius:6px; overflow:hidden; }
+  .bar-fill { height:100%; width:0%; background:#4a86e8; transition:width .15s; }
+  .stage { color:#9aa0b4; font-size:12px; margin-top:6px; }
+  .clarify { margin-top:14px; padding:10px 14px; background:#3a2e16; color:#ffd9a0; border:1px solid #5a4520; border-radius:10px; font-size:14px; }
+  .result { margin-top:20px; }
+  .result h2 { font-size:16px; }
+  .result canvas, .result video, .result img { max-width:100%; border-radius:10px; margin-top:8px; }
+  .download { display:inline-block; margin-top:10px; padding:9px 16px; background:#2e7d32; color:#fff; text-decoration:none; border-radius:8px; font-weight:600; }
+  .hidden { display:none; }
+  .status { text-align:center; color:#9aa0b4; font-size:13px; margin:10px 0; }
+  @media (max-width:640px){ .drop-grid { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header><h1>Browser Face Swap</h1><p class="sub">Runs 100% in your browser. No installs.</p></header>
+<main>
+  <div class="status" id="status">Loading face model…</div>
+  <div class="drop-grid">
+    <div class="dropzone" id="source-zone">
+      <h2>1. Source (the face)</h2>
+      <p class="hint">One clear face. Image or video.</p>
+      <input type="file" id="source-input" accept="image/*,video/*" hidden />
+      <div class="picker">Click or drop</div>
+      <div class="filename" id="source-name"></div>
+    </div>
+    <div class="dropzone" id="target-zone">
+      <h2>2. Target</h2>
+      <p class="hint">Image or video.</p>
+      <input type="file" id="target-input" accept="image/*,video/*" hidden />
+      <div class="picker">Click or drop</div>
+      <div class="filename" id="target-name"></div>
+      <div class="face-info" id="face-info"></div>
+    </div>
+  </div>
+  <div class="chat-box">
+    <h2>3. Instructions (optional)</h2>
+    <textarea id="instruction" rows="3" placeholder='e.g. "face 2", "all faces", "main face", "only the first face"'></textarea>
+  </div>
+  <button id="generate-btn" disabled>Generate</button>
+  <div id="progress" class="progress hidden">
+    <div class="bar"><div id="bar-fill" class="bar-fill"></div></div>
+    <div id="stage" class="stage"></div>
+  </div>
+  <div id="clarify" class="clarify hidden"></div>
+  <div id="result" class="result hidden">
+    <h2>Result</h2>
+    <div id="preview"></div>
+    <a id="download-btn" class="download hidden" download>Download</a>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const FACE_OVAL = [10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109];
+const KP = { eyeL: 33, eyeR: 263, nose: 1 };
+
+let faceMesh = null;
+let sourceData = null;   // {canvas, kp:[[x,y]x3]}
+let targetData = null;   // {isVideo, canvas (first frame), videoEl?, faces:[{landmarks,bbox,area}]}
+
+async function initModel() {
+  faceMesh = new FaceMesh({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/${f}` });
+  faceMesh.setOptions({ maxNumFaces: 5, refineLandmarks: false, minDetectionConfidence: 0.5 });
+  faceMesh.onResults(() => {});
+  $("status").textContent = "Ready. Pick a source and a target.";
+}
+
+function fileToCanvas(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const isVideo = file.type.startsWith("video");
+    if (isVideo) {
+      const v = document.createElement("video");
+      v.src = url; v.muted = true; v.playsInline = true;
+      v.onloadeddata = () => {
+        v.currentTime = Math.min(0.1, (v.duration || 0.1) / 2);
+      };
+      v.onseeked = () => {
+        const c = document.createElement("canvas");
+        c.width = v.videoWidth; c.height = v.videoHeight;
+        c.getContext("2d").drawImage(v, 0, 0);
+        resolve({ canvas: c, isVideo: true, videoEl: v });
+      };
+      v.onerror = () => reject(new Error("Could not read video."));
+    } else {
+      const img = new Image();
+      img.onload = () => {
+        const c = document.createElement("canvas");
+        c.width = img.naturalWidth; c.height = img.naturalHeight;
+        c.getContext("2d").drawImage(img, 0, 0);
+        URL.revokeObjectURL(url);
+        resolve({ canvas: c, isVideo: false });
+      };
+      img.onerror = () => reject(new Error("Could not read image."));
+      img.src = url;
+    }
+  });
+}
+
+function getFaces(imageEl) {
+  return new Promise((resolve, reject) => {
+    faceMesh.onResults = (res) => {
+      const out = [];
+      (res.multiFaceLandmarks || []).forEach(lm => {
+        const pts = lm.map(p => [p.x * imageEl.width, p.y * imageEl.height]);
+        let minX=1e9,minY=1e9,maxX=-1,maxY=-1;
+        pts.forEach(p=>{ minX=Math.min(minX,p[0]); minY=Math.min(minY,p[1]); maxX=Math.max(maxX,p[0]); maxY=Math.max(maxY,p[1]); });
+        out.push({ landmarks: pts, bbox:[minX,minY,maxX,maxY], area:(maxX-minX)*(maxY-minY) });
+      });
+      out.sort((a,b)=>b.area-a.area);
+      resolve(out);
+    };
+    faceMesh.send({ image: imageEl }).catch(reject);
+  });
+}
+
+function keyPoints(landmarks) {
+  return [ landmarks[KP.eyeL], landmarks[KP.eyeR], landmarks[KP.nose] ];
+}
+
+function affineFrom3(s, t) {
+  const [s0,s1,s2] = s, [t0,t1,t2] = t;
+  const det = (s1[0]-s0[0])*(s2[1]-s0[1]) - (s2[0]-s0[0])*(s1[1]-s0[1]);
+  if (Math.abs(det) < 1e-6) return null;
+  const a1 = ((t1[0]-t0[0])*(s2[1]-s0[1]) - (t2[0]-t0[0])*(s1[1]-s0[1])) / det;
+  const b1 = ((s1[0]-s0[0])*(t2[0]-t0[0]) - (s2[0]-s0[0])*(t1[0]-t0[0])) / det;
+  const c1 = t0[0] - a1*s0[0] - b1*s0[1];
+  const a2 = ((t1[1]-t0[1])*(s2[1]-s0[1]) - (t2[1]-t0[1])*(s1[1]-s0[1])) / det;
+  const b2 = ((s1[0]-s0[0])*(t2[1]-t0[1]) - (s2[0]-s0[0])*(t1[1]-t0[1])) / det;
+  const c2 = t0[1] - a2*s0[0] - b2*s0[1];
+  return { a1, a2, b1, b2, c1, c2 };
+}
+
+function swapFace(outCtx, targetCanvas, sourceCanvas, srcKp, tgtLandmarks) {
+  const W = targetCanvas.width, H = targetCanvas.height;
+  const tgtKp = keyPoints(tgtLandmarks);
+  const m = affineFrom3(srcKp, tgtKp);
+  if (!m) return;
+  const tempA = document.createElement("canvas"); tempA.width=W; tempA.height=H;
+  const ta = tempA.getContext("2d");
+  ta.setTransform(m.a1, m.a2, m.b1, m.b2, m.c1, m.c2);
+  ta.drawImage(sourceCanvas, 0, 0);
+  ta.setTransform(1,0,0,1,0,0);
+
+  const mask = document.createElement("canvas"); mask.width=W; mask.height=H;
+  const mc = mask.getContext("2d");
+  mc.fillStyle="black"; mc.fillRect(0,0,W,H);
+  mc.fillStyle="white"; mc.beginPath();
+  FACE_OVAL.forEach((idx,i)=>{ const p=tgtLandmarks[idx]; i?mc.lineTo(p[0],p[1]):mc.moveTo(p[0],p[1]); });
+  mc.closePath(); mc.fill();
+
+  const blurred = document.createElement("canvas"); blurred.width=W; blurred.height=H;
+  const bc = blurred.getContext("2d");
+  bc.filter = "blur(6px)"; bc.drawImage(mask,0,0); bc.filter="none";
+
+  const masked = document.createElement("canvas"); masked.width=W; masked.height=H;
+  const ma = masked.getContext("2d");
+  ma.drawImage(tempA,0,0);
+  ma.globalCompositeOperation="destination-in";
+  ma.drawImage(blurred,0,0);
+  ma.globalCompositeOperation="source-over";
+
+  outCtx.drawImage(masked,0,0);
+}
+
+// ---- instruction parser (JS port) ----
+function parseInstruction(text, faceCount) {
+  const t = (text||"").toLowerCase().trim();
+  const r = { faceIndex:null, allFaces:false, ambiguous:null };
+  if (!t) return r;
+  if (/\b(all faces|every face|both faces)\b/.test(t)) { r.allFaces=true; return r; }
+  let m = t.match(/\bface\s*#?\s*(\d+)\b/) || t.match(/\bperson\s*#?\s*(\d+)\b/) || t.match(/\b(\d+)(?:st|nd|rd|th)\s+face/) || t.match(/\b(\d+)(?:st|nd|rd|th)\s+person/);
+  if (m) {
+    const idx = parseInt(m[1],10)-1;
+    if (faceCount && idx >= faceCount) { r.ambiguous = `Instruction asks for face ${idx+1}, but the target only has ${faceCount} face(s). Which face should I use?`; return r; }
+    r.faceIndex = idx; return r;
+  }
+  const words = { first:0, second:1, third:2, fourth:3, fifth:4 };
+  for (const w in words) {
+    if (new RegExp(`\\b${w}\\s+(face|person)\\b`).test(t)) {
+      if (faceCount && words[w] >= faceCount) { r.ambiguous = `I found ${faceCount} face(s). There is no ${w} face. Which face should I use?`; return r; }
+      r.faceIndex = words[w]; return r;
+    }
+  }
+  if (/\b(main|largest|primary|biggest|prominent)\s+face\b/.test(t) || /\bmain\s+person\b/.test(t)) { r.faceIndex=0; return r; }
+  return r;
+}
+
+// ---- zones ----
+function setupZone(zoneId, inputId, isSource) {
+  const zone = $(zoneId), input = $(inputId);
+  zone.addEventListener("click", () => input.click());
+  ["dragover","dragenter"].forEach(e=>zone.addEventListener(e, ev=>{ev.preventDefault();zone.classList.add("over");}));
+  ["dragleave","drop"].forEach(e=>zone.addEventListener(e, ev=>{ev.preventDefault();zone.classList.remove("over");}));
+  zone.addEventListener("drop", ev=>{ const f=ev.dataTransfer.files[0]; if(f) handleFile(f,isSource,zone); });
+  input.addEventListener("change", ()=>{ if(input.files[0]) handleFile(input.files[0],isSource,zone); });
+}
+setupZone("source-zone","source-input",true);
+setupZone("target-zone","target-input",false);
+
+async function handleFile(file, isSource, zone) {
+  zone.querySelector(".filename").textContent = file.name;
+  zone.querySelector(".picker").textContent = "Reading…";
+  try {
+    const { canvas, isVideo, videoEl } = await fileToCanvas(file);
+    const faces = await getFaces(canvas);
+    if (isSource) {
+      if (faces.length === 0) throw new Error("No face detected in source.");
+      if (faces.length > 1) throw new Error("Source has multiple faces. Use one clear face.");
+      sourceData = { canvas, kp: keyPoints(faces[0].landmarks) };
+    } else {
+      targetData = { isVideo, canvas, videoEl, faces };
+      $("face-info").textContent = faces.length
+        ? `Detected ${faces.length} face(s). Ordered by size (1 = largest).`
+        : "No faces detected in target.";
+    }
+    zone.querySelector(".picker").textContent = "Replace";
+    $("generate-btn").disabled = !(sourceData && targetData);
+  } catch (e) {
+    zone.querySelector(".picker").textContent = "Error: " + e.message;
+  }
+}
+
+// ---- generate ----
+$("generate-btn").addEventListener("click", async () => {
+  $("generate-btn").disabled = true;
+  $("progress").classList.remove("hidden");
+  $("clarify").classList.add("hidden");
+  $("result").classList.add("hidden");
+  $("bar-fill").style.width = "0%";
+  $("stage").textContent = "Starting…";
+
+  const parsed = parseInstruction($("instruction").value, targetData.faces.length);
+  if (parsed.ambiguous) {
+    $("progress").classList.add("hidden");
+    $("clarify").textContent = parsed.ambiguous;
+    $("clarify").classList.remove("hidden");
+    $("generate-btn").disabled = false;
+    return;
+  }
+  try {
+    if (targetData.isVideo) await processVideo(parsed);
+    else processImage(parsed);
+  } catch (e) {
+    $("stage").textContent = "Error: " + e.message;
+    $("generate-btn").disabled = false;
+  }
+});
+
+function selectedFaces(parsed) {
+  if (parsed.allFaces) return targetData.faces.map((_,i)=>i);
+  if (parsed.faceIndex !== null) return [parsed.faceIndex];
+  return [0]; // default largest
+}
+
+function processImage(parsed) {
+  const W = targetData.canvas.width, H = targetData.canvas.height;
+  const out = document.createElement("canvas"); out.width=W; out.height=H;
+  const ctx = out.getContext("2d");
+  ctx.drawImage(targetData.canvas, 0, 0);
+  const sel = selectedFaces(parsed);
+  sel.forEach(i => {
+    const f = targetData.faces[i];
+    if (f) swapFace(ctx, targetData.canvas, sourceData.canvas, sourceData.kp, f.landmarks);
+  });
+  $("bar-fill").style.width = "100%";
+  $("stage").textContent = "Done";
+  showResult(out.toDataURL("image/png"), false, "result.png");
+  $("generate-btn").disabled = false;
+}
+
+async function processVideo(parsed) {
+  const video = targetData.videoEl;
+  video.currentTime = 0;
+  const W = video.videoWidth, H = video.videoHeight;
+  const out = document.createElement("canvas"); out.width=W; out.height=H;
+  const octx = out.getContext("2d");
+
+  const canvasStream = out.captureStream(30);
+  let audioTracks = [];
+  try {
+    const vs = video.captureStream ? video.captureStream() : video.mozCaptureStream();
+    audioTracks = vs.getAudioTracks();
+  } catch(e) {}
+  const stream = new MediaStream([...canvasStream.getVideoTracks(), ...audioTracks]);
+  const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus") ? "video/webm;codecs=vp9,opus" : "video/webm";
+  const recorder = new MediaRecorder(stream, { mimeType: mime });
+  const chunks = [];
+  recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  const done = new Promise(res => { recorder.onstop = () => res(new Blob(chunks, { type: "video/webm" })); });
+  recorder.start();
+
+  video.muted = true;
+  await video.play();
+
+  let stopped = false;
+  faceMesh.onResults = (res) => {
+    octx.drawImage(video, 0, 0, W, H);
+    const faces = (res.multiFaceLandmarks || []).map(lm => {
+      const pts = lm.map(p => [p.x*W, p.y*H]);
+      let minX=1e9,minY=1e9,maxX=-1,maxY=-1;
+      pts.forEach(p=>{minX=Math.min(minX,p[0]);minY=Math.min(minY,p[1]);maxX=Math.max(maxX,p[0]);maxY=Math.max(maxY,p[1]);});
+      return { landmarks: pts, area:(maxX-minX)*(maxY-minY) };
+    }).sort((a,b)=>b.area-a.area);
+    const sel = selectedFaces(parsed);
+    sel.forEach(i => { if (faces[i]) swapFace(octx, out, sourceData.canvas, sourceData.kp, faces[i].landmarks); });
+    $("bar-fill").style.width = Math.min(100, (video.currentTime/(video.duration||1))*100) + "%";
+    $("stage").textContent = `Processing… ${video.currentTime.toFixed(1)}s / ${(video.duration||0).toFixed(1)}s`;
+  };
+
+  const loop = async () => {
+    if (stopped) return;
+    if (video.ended) {
+      stopped = true;
+      recorder.stop();
+      return;
+    }
+    await faceMesh.send({ image: video });
+    requestAnimationFrame(loop);
+  };
+  loop();
+
+  const blob = await done;
+  video.pause();
+  const url = URL.createObjectURL(blob);
+  $("bar-fill").style.width = "100%";
+  $("stage").textContent = "Done";
+  showResult(url, true, "result.webm");
+  $("generate-btn").disabled = false;
+}
+
+function showResult(url, isVideo, filename) {
+  $("progress").classList.add("hidden");
+  $("result").classList.remove("hidden");
+  const prev = $("preview"); prev.innerHTML = "";
+  if (isVideo) {
+    const v = document.createElement("video"); v.src = url; v.controls = true; prev.appendChild(v);
+  } else {
+    const i = document.createElement("img"); i.src = url; prev.appendChild(i);
+  }
+  const dl = $("download-btn"); dl.href = url; dl.download = filename; dl.classList.remove("hidden");
+}
+
+initModel().catch(e => { $("status").textContent = "Model load failed: " + e.message; });
+</script>
+</body>
+</html>
